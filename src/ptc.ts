@@ -26,6 +26,20 @@ import { extractText, prepareProjection } from './tool.ts'
 /** The single model-facing tool of the PTC surface. */
 export const CUA_TOOL_NAME = 'lcu_cua'
 
+/**
+ * An application-level failure whose remote execution has already settled
+ * cleanly inside the REPL (or failed local validation before any remote call
+ * was dispatched). Unlike transport, cancellation, or protocol failures, it
+ * does not leave desktop cleanup in an unknown state.
+ */
+export class CuaMethodError extends Error {
+  readonly remoteOutcome = 'settled' as const
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'CuaMethodError'
+  }
+}
+
 /** Marker printed by the in-REPL bridge so the host can find structured output. */
 export const CUA_RESULT_MARKER = '__DSH_LCU_RESULT__'
 
@@ -168,7 +182,7 @@ function nativeRequest(request: CuaRequest, epoch?: string): CuaRequest {
   if (epoch === undefined || request.target === undefined) return request
   const prefix = `${epoch}:`
   if (!request.target.startsWith(prefix) || request.target.length === prefix.length) {
-    throw new Error('LCU_STALE_HANDLE: acquire a fresh app or tab in the current runtime epoch')
+    throw new CuaMethodError('LCU_STALE_HANDLE: acquire a fresh app or tab in the current runtime epoch')
   }
   return { ...request, target: request.target.slice(prefix.length) }
 }
@@ -192,17 +206,17 @@ export interface CuaRequest {
  * @throws {Error} when the request shape is not usable.
  */
 export function readCuaRequest(value: unknown): CuaRequest {
-  if (!isRecord(value)) throw new Error('cua: expected an object')
+  if (!isRecord(value)) throw new CuaMethodError('cua: expected an object')
   const method = value.method
   if (typeof method !== 'string' || method.length === 0) {
-    throw new Error('cua: method must be a non-empty string')
+    throw new CuaMethodError('cua: method must be a non-empty string')
   }
   if (!METHOD_NAME.test(method) || RESERVED_METHODS.has(method)) {
-    throw new Error(`cua: invalid method name "${method}"`)
+    throw new CuaMethodError(`cua: invalid method name "${method}"`)
   }
   const target = typeof value.target === 'string' && value.target !== '' ? value.target : undefined
   const args = value.args === undefined ? [] : value.args
-  if (!Array.isArray(args)) throw new Error('cua: args must be an array when present')
+  if (!Array.isArray(args)) throw new CuaMethodError('cua: args must be an array when present')
   return {
     ...(target === undefined ? {} : { target }),
     method,
@@ -263,7 +277,7 @@ async function invokeCua(
     '{',
     `  const result = globalThis.__dshLcu && globalThis.__dshLcu.results.get(${JSON.stringify(token)})`,
     `  if (globalThis.__dshLcu) globalThis.__dshLcu.results.delete(${JSON.stringify(token)})`,
-    `  console.log(${JSON.stringify(CUA_RESULT_MARKER)} + JSON.stringify(result ?? { ok: false, error: 'missing bridge result' }))`,
+    `  console.log(${JSON.stringify(CUA_RESULT_MARKER)} + JSON.stringify(result ?? { ok: false, missing: true, error: 'missing bridge result' }))`,
     '}',
   ].join('\n')
   const second = await connection.callTool('js', { code: secondCode }, subCall('2'))
@@ -284,8 +298,11 @@ async function invokeCua(
     throw new LcuError('tools/call', `cua ${request.method}: the runtime returned invalid bridge output`)
   }
   if (!isRecord(payload) || payload.ok !== true) {
+    if (isRecord(payload) && payload.ok === false && payload.missing !== true && typeof payload.error === 'string' && !signal.aborted) {
+      throw new CuaMethodError(`cua ${request.method}: ${payload.error}`)
+    }
     const reason = isRecord(payload) && typeof payload.error === 'string' ? payload.error : 'unknown runtime error'
-    throw new Error(`cua ${request.method}: ${reason}`)
+    throw new LcuError('tools/call', `cua ${request.method}: ${reason}`)
   }
   return { value: payload.value, content: first.isError ? [] : first.content }
 }
@@ -308,21 +325,21 @@ async function stopApp(
   args: readonly unknown[],
 ): Promise<unknown> {
   if (!connection.hasHostControl) {
-    throw new Error(
+    throw new CuaMethodError(
       'the per-application Stop is unavailable: nothing in this configuration serves the runtime control channel',
     )
   }
   const turn = options.currentTurn?.()
-  if (turn === undefined) throw new Error('no active turn: computer use is released between turns')
+  if (turn === undefined) throw new CuaMethodError('no active turn: computer use is released between turns')
   const sessionId = connection.sessionId
-  if (sessionId === undefined) throw new Error('this runtime is not bound to a session')
+  if (sessionId === undefined) throw new CuaMethodError('this runtime is not bound to a session')
   const requested = typeof args[0] === 'string' && args[0] !== '' ? args[0] : undefined
   const activeApplications = await connection.controlStatus(sessionId, turn)
   if (requested === undefined) return { activeApplications }
   const target = activeApplications.find((app) => app.bundleIdentifier === requested)
     ?? activeApplications.find((app) => app.name === requested)
   if (target === undefined) {
-    throw new Error(`computer use is not holding "${requested}"; held: `
+    throw new CuaMethodError(`computer use is not holding "${requested}"; held: `
       + (activeApplications.map((app) => app.bundleIdentifier).join(', ') || 'nothing'))
   }
   await connection.controlStop(sessionId, turn, target.bundleIdentifier)

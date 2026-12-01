@@ -12,8 +12,9 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 import { connectCua, type CuaBridgeRequest } from '../src/bridge.ts'
 import {
-  CUA_RESULT_MARKER, createCuaTool, ptcBridgeInstructions, readCuaRequest,
+  CUA_RESULT_MARKER, CuaMethodError, createCuaTool, ptcBridgeInstructions, readCuaRequest,
 } from '../src/ptc.ts'
+import { LcuError } from '../src/connection.ts'
 import type { RuntimeConnection } from '../src/session.ts'
 
 const ctx = {} as Context
@@ -128,4 +129,55 @@ test('the PTC instructions embed the bridge file URL', () => {
   assert.match(text, /connectCua/)
   assert.match(text, /file:\/\/\/profile\/lib\/bridge\.js/)
   assert.match(text, /Do not call `js`/)
+})
+
+test('bridge handles ignore implicit JS serialization and inspection probes', async () => {
+  const calls: CuaBridgeRequest[] = []
+  const cua = connectCua(async (request) => {
+    calls.push(request)
+    if (request.method === 'getTab') return { __handle: 't1', id: 'tab-1', title: 'Tetris' }
+    return null
+  })
+  const tab = await cua.getTab!('1') as any
+  assert.equal(JSON.stringify(tab), JSON.stringify({ id: 'tab-1', title: 'Tetris' }))
+  assert.equal(tab.toJSON, undefined)
+  assert.equal(tab.inspect, undefined)
+  assert.equal(tab.then, undefined)
+  assert.equal(String(tab), '[object Object]')
+  assert.equal(tab.valueOf(), tab)
+  assert.equal((cua as any).toJSON, undefined)
+  assert.equal(String(cua), '[object Object]')
+  assert.deepEqual(calls, [{ method: 'getTab', args: ['1'] }])
+})
+
+test('host tool classifies settled in-REPL errors as CuaMethodError and missing bridge output as LcuError', async () => {
+  const makeConnection = (secondPayload: Record<string, unknown>) => {
+    let n = 0
+    return {
+      sessionId: 'session-1',
+      hasHostControl: true,
+      modelTools: () => [],
+      callTool: async () => {
+        n += 1
+        if (n % 2 === 1) return { content: [{ type: 'text', text: '' }], isError: false }
+        return { content: [{ type: 'text', text: `${CUA_RESULT_MARKER}${JSON.stringify(secondPayload)}` }], isError: false }
+      },
+      turnEnded: async () => {},
+      controlStatus: async () => [],
+      controlStop: async () => {},
+      close: async () => {},
+    } as unknown as RuntimeConnection
+  }
+
+  const settledTool = createCuaTool(makeConnection({ ok: false, error: 'strict mode violation' }), ctx)
+  await assert.rejects(
+    () => settledTool.execute({ method: 'click' }, exec),
+    (err: unknown) => err instanceof CuaMethodError && err.remoteOutcome === 'settled' && /strict mode violation/.test(err.message),
+  )
+
+  const missingTool = createCuaTool(makeConnection({ ok: false, missing: true, error: 'missing bridge result' }), ctx)
+  await assert.rejects(
+    () => missingTool.execute({ method: 'click' }, exec),
+    (err: unknown) => err instanceof LcuError && !(err instanceof CuaMethodError),
+  )
 })

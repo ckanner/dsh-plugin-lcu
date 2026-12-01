@@ -46,7 +46,7 @@ else await scheduler.releaseLease(receipt)
 
 调度器必须先取得真实 GUI 资源的跨进程独占租约。租约包含 `leaseId`、`resourceId`、`leaseEpoch`、`ownerInvocationId`；传入这些字段本身不授予权限。`verifyLease` 必须核验当前有效所有权，不能只比较同一请求里两份自报数据。
 
-同一次 invocation 的 root 和已准入后代可以共享租约，没有 root-only 或固定助手数量限制。每个 Agent 保持独立运行时连接、真实 session ID 和唯一 turn ID。所有 Agent 按 `resourceId` 串行执行完整 GUI 调用，包括一次 PTC RPC 内的两次原生调用。某个调用取消或失败后，同资源的兄弟 Agent 会被阻断，直到该所有者的 turn cleanup 获得确认。进程内串行队列与宿主的跨进程租约互补。
+同一次 invocation 的 root 和已准入后代可以共享租约，没有 root-only 或固定助手数量限制。每个 Agent 保持独立运行时连接、真实 session ID 和唯一 turn ID。所有 Agent 按 `resourceId` 串行执行完整 GUI 调用，包括一次 PTC RPC 内的两次原生调用。某个调用被取消、断连或远端结果未知时，同资源的兄弟 Agent 会被阻断，直到该所有者的 turn cleanup 获得确认；已在 REPL 内明确结束的应用级报错（如定位器超时、严格模式多匹配或调用前参数校验失败）会发出 `remoteOutcome: 'settled'` 的 `call.failed` 事件并保持租约可用，不误阻断同回合后续调用。进程内串行队列与宿主的跨进程租约互补。
 
 如果 Agent 已存在 `cua`、`lcu_cua`、`js`、`js_reset` 工具，managed attach 会拒绝。宿主应保持受管组合唯一，避免旧工具绕过租约核验；挂载后也应保持此条件。桌面默认插件会跳过已经被 managed 入口认领的 Agent。
 

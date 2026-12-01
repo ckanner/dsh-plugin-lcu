@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- Distinguish cleanly settled in-REPL application errors (e.g., Playwright locator timeouts, strict-mode violations, JS syntax errors, unknown methods, stale handles) from unknown-outcome transport, cancellation, and cleanup failures in `dsh-plugin-lcu/managed`. Settled errors now emit `call.failed` with `remoteOutcome: 'settled'` and keep the GUI lease ready for subsequent calls in the same turn, while transport/abort/cleanup failures continue to block the resource as `unknown`.
+- Guard `dsh-plugin-lcu/bridge` handle proxies against implicit JavaScript/Node property probes (`toJSON`, `inspect`, `toString`, `valueOf`) so `JSON.stringify(handle)` and `console.log(handle)` never dispatch spurious remote RPC calls.
+
 ## 0.5.1
 
 - Accept the DSH 0.2.1-rc.5 through 0.3 compatibility window for the host

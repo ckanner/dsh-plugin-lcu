@@ -8,7 +8,7 @@ import { nativeAppApproval, normalizeApps, normalizeOrigins, originApprovalOrigi
 import { presentLcuApproval } from './authority.ts'
 import { LcuConnection, type LcuTurnEndEvent } from './connection.ts'
 import { claimManagedAgent } from './ownership.ts'
-import { CUA_TOOL_NAME, ptcBridgeInstructions, registerCuaTool, type CuaRequest } from './ptc.ts'
+import { CUA_TOOL_NAME, CuaMethodError, ptcBridgeInstructions, registerCuaTool, type CuaRequest } from './ptc.ts'
 import { ManagedSession } from './session.ts'
 
 /** Identity supplied by the trusted scheduler; it is never read from model arguments. */
@@ -328,6 +328,15 @@ export async function attachManagedLcu(ctx: Context, options: ManagedLcuOptions)
         return result
       } catch (error) {
         recordError(error)
+        if (error instanceof CuaMethodError && !turnController.signal.aborted && !exec.signal.aborted) {
+          // Pre-dispatch validation or a cleanly settled in-REPL application error
+          // (e.g. locator mismatch, strict-mode violation, JS SyntaxError) on a live
+          // transport does not leave desktop cleanup unknown. Keep the lease usable
+          // for subsequent calls in this turn; turn cleanup still runs at stopTurn/close.
+          state = 'ready'
+          await emit('call.failed', { method: request.method, error: errorText(error), remoteOutcome: 'settled' }, exec)
+          throw error
+        }
         // An operation may have reached the remote runtime before its promise failed.
         state = 'blocked'; cleanup = 'unknown'; turnController.abort(error); blockResource(lease.resourceId, resourceOwner)
         await emit('call.failed', { method: request.method, error: errorText(error), remoteOutcome: 'unknown' }, exec)

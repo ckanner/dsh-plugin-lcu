@@ -294,3 +294,20 @@ test('unknown desktop cleanup keeps the revoked Agent from silently reopening an
   await h.emit('agent-preset/selected','desktop-unknown','heavy')
   assert.equal(h.tools.size,0,'unconfirmed owner cannot be replaced by a fresh connection')
 })
+
+test('settled in-REPL method errors and stale handles do not poison the GUI lease',async t=>{
+  const f=fixture(t,{images:0}),h=harness('settled-error'),o=options(h,f.app,f.app)
+  const handle=await attached(t,h,o.opts)
+  // Calling a nonexistent method settles cleanly inside the REPL try/catch.
+  await assert.rejects(()=>h.execute({method:'nonExistentMethod'}),/unknown method nonExistentMethod/)
+  // Passing a stale handle fails pre-dispatch validation cleanly.
+  await assert.rejects(()=>h.execute({target:'wrong-epoch:h1',method:'click'}),/LCU_STALE_HANDLE/)
+  assert.equal(handle.snapshot().state,'ready')
+  // Subsequent GUI calls in the same turn must continue working without unconfirmed cleanup errors.
+  const stateResult=await h.execute({method:'getState'})
+  assert.ok(stateResult.value)
+  const failed=o.events.filter(event=>event.type==='call.failed')
+  assert.equal(failed.length,2)
+  assert.ok(failed.every(event=>event.facts.remoteOutcome==='settled'))
+  assert.equal((await handle.close()).cleanup,'confirmed')
+})

@@ -34,6 +34,13 @@ const METHOD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 /** Reserved names a model-controlled method string must never reach. */
 const RESERVED_METHODS = new Set(['__proto__', 'prototype', 'constructor'])
 
+/**
+ * Implicit JavaScript/Node property probes (e.g. `await handle`,
+ * `JSON.stringify(handle)`, `console.log(handle)`) that must never be turned
+ * into remote RPC calls.
+ */
+const IGNORED_PROXY_PROPS = new Set(['then', 'toJSON', 'inspect'])
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -64,9 +71,12 @@ export function connectCua(call: CuaBridgeCall, log?: (text: string) => void): C
 
   const makeHandle = (id: string, properties: Record<string, unknown> = {}): CuaBridgeObject => new Proxy(properties as CuaBridgeObject, {
     get(target, property) {
-      // A Proxy is otherwise awaitable if it exposes `then`; a handle must not
-      // be mistaken for a promise by `await cua.getApp(...)`.
-      if (property === 'then') return undefined
+      // A Proxy is otherwise awaitable if it exposes `then`, and JSON.stringify
+      // or console inspection probes `toJSON` / `inspect`; none of these should
+      // dispatch a remote RPC method call.
+      if (typeof property === 'string' && IGNORED_PROXY_PROPS.has(property)) return undefined
+      if (property === 'toString') return Object.prototype.toString
+      if (property === 'valueOf') return Object.prototype.valueOf
       if (typeof property === 'string' && Object.hasOwn(target, property)) {
         return target[property]
       }
@@ -97,7 +107,9 @@ export function connectCua(call: CuaBridgeCall, log?: (text: string) => void): C
 
   return new Proxy({} as CuaBridgeObject, {
     get(_target, property) {
-      if (property === 'then') return undefined
+      if (typeof property === 'string' && IGNORED_PROXY_PROPS.has(property)) return undefined
+      if (property === 'toString') return Object.prototype.toString
+      if (property === 'valueOf') return Object.prototype.valueOf
       if (typeof property !== 'string' || !METHOD_NAME.test(property) || RESERVED_METHODS.has(property)) {
         return undefined
       }
