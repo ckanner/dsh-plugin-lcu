@@ -2,13 +2,13 @@
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { generationOf, planLaunch, resolveApp } from './app.ts'
 import { nativeAppApproval, normalizeApps, normalizeOrigins, originApprovalOrigin } from './approval.ts'
 import { presentLcuApproval } from './authority.ts'
 import { LcuConnection, type LcuTurnEndEvent } from './connection.ts'
 import { claimManagedAgent } from './ownership.ts'
-import { CUA_TOOL_NAME, CuaMethodError, ptcBridgeInstructions, registerCuaTool, type CuaRequest } from './ptc.ts'
+import { CUA_TOOL_NAME, CuaMethodError, createCuaTool, ptcBridgeInstructions, type CuaRequest } from './ptc.ts'
 import { ManagedSession } from './session.ts'
 
 /** Identity supplied by the trusted scheduler; it is never read from model arguments. */
@@ -152,7 +152,12 @@ export async function attachManagedLcu(ctx: Context, options: ManagedLcuOptions)
   if (options.lease.ownerInvocationId !== options.identity.invocationId) throw new ManagedLcuError('lease belongs to another invocation')
   if (typeof options.verifyLease !== 'function' || typeof options.onEvent !== 'function') throw new ManagedLcuError('verifyLease and onEvent are required host callbacks')
   if (ctx.get('agents')?.get(String(agent.id)) !== agent) throw new ManagedLcuError('managed attachment requires the exact live registered Agent')
-  if (agent.ctx.tools.schemas(agent).some(tool => ['cua', CUA_TOOL_NAME, 'js', 'js_reset'].includes(tool.name))) {
+  // Pre-registry hosts expose schemas(); PTC roots now expose only run_code.
+  const tools = agent.ctx.tools
+  const legacy = tools as { schemas?(scope: Agent): readonly { name: string }[] }
+  const current = legacy.schemas?.(agent) ?? tools.getAll(agent)
+  const exclusive = new Set(['cua', CUA_TOOL_NAME, 'js', 'js_reset'])
+  if (current.some(tool => exclusive.has(tool.name))) {
     throw new ManagedLcuError('unmanaged CUA tools are already registered; use an exclusive managed composition')
   }
   if (blockers.has(options.lease.resourceId)) throw new ManagedLcuError('GUI resource has unconfirmed prior cleanup')
@@ -260,6 +265,15 @@ export async function attachManagedLcu(ctx: Context, options: ManagedLcuOptions)
   }
 
   try {
+    // Hidden program bindings and later conflicts cannot be detected from getAll().
+    let owned: ToolDefinition | undefined
+    if (legacy.schemas === undefined) disposers.push(tools.guard(exec => {
+      if (!exclusive.has(exec.name)) return undefined
+      for (let definition = exec.definition; definition !== undefined; definition = definition.origin) {
+        if (definition === owned) return undefined
+      }
+      return 'unmanaged CUA tools cannot run during a managed attachment'
+    }))
     await verifyAdmission('attach')
     const plan = planLaunch({
       ...(config.app === undefined ? {} : { appPath: config.app }),
@@ -343,12 +357,13 @@ export async function attachManagedLcu(ctx: Context, options: ManagedLcuOptions)
         throw error
       }
     })
-    disposers.push(registerCuaTool(agent.ctx, boundRuntime, ctx, {
+    owned = createCuaTool(boundRuntime, ctx, {
       currentTurn: () => turnId,
       callSignal: () => turnController.signal,
       aroundCall,
       onMedia: async (observation, exec) => { await emit('media', { ...observation, evidenceAttachedToRun: false, candidateId: identity.candidateId ?? null }, exec) },
-    }))
+    })
+    disposers.push(tools.register(owned))
     disposers.push(agent.ctx.systemPrompt.section({
       name: 'lcu-managed-instructions', order: 0,
       text: ptcBridgeInstructions(new URL('./bridge.js', import.meta.url).href),

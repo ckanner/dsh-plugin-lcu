@@ -92,6 +92,7 @@ declare module '@deepseek-ai/dsh-tools' {
 
   /** A complete tool contribution. */
   export interface ToolDefinition extends ToolSchema {
+    readonly origin?: ToolDefinition
     readonly output: ToolOutputDefinition
     execute(args: never, exec: ToolRunContext): Promise<unknown>
     projectContent?(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>): ContentBlock[] | undefined
@@ -102,7 +103,8 @@ declare module '@deepseek-ai/dsh-tools' {
   /** The tool registry a context exposes. */
   export interface ToolRegistry {
     register(definition: ToolDefinition): () => void
-    schemas(agent?: Agent): readonly ToolSchema[]
+    getAll(agent?: Agent): readonly ToolDefinition[]
+    guard(check: (exec: { readonly agent?: Agent; readonly name: string; readonly definition?: ToolDefinition }) => string | undefined): () => void
   }
 }
 
@@ -259,6 +261,7 @@ declare module '@deepseek-ai/cordis' {
   /** The live-Agent registry, keyed by session id. */
   export interface AgentRegistry {
     get(id: string): Agent | undefined
+    list(): Agent[]
   }
 
   export interface Logger {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3-rc.1
+
+- Support DSH 0.3 root tool registries. Guard managed calls against conflicting native and nested PTC tools, retaining legacy registry support.
+- Attach eligible live Agents on reload and roll back interrupted or failed registrations.
+
 ## 0.5.2
 
 - Distinguish cleanly settled in-REPL application errors (e.g., Playwright locator timeouts, strict-mode violations, JS syntax errors, unknown methods, stale handles) from unknown-outcome transport, cancellation, and cleanup failures in `dsh-plugin-lcu/managed`. Settled errors now emit `call.failed` with `remoteOutcome: 'settled'` and keep the GUI lease ready for subsequent calls in the same turn, while transport/abort/cleanup failures continue to block the resource as `unknown`.

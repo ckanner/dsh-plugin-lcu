@@ -33,11 +33,15 @@ function harness(id='agent-1', existing: string[] = [], questions=true) {
   let agent:Agent
   let live=true
   const ctx={
-    tools:{register(tool){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);return()=>tools.delete(tool.name)},schemas:()=>[...tools.values()]},
+    tools:{
+      register(tool){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);return()=>tools.delete(tool.name)},
+      getAll:()=>[...tools.values()],
+      guard(fn){const set=listeners.get('guard')??new Set();set.add(fn);listeners.set('guard',set);return()=>set.delete(fn)},
+    },
     systemPrompt:{section:()=>()=>{}},
     logger:{debug(){},info(){},warn(){},error(){}},
     get(name){
-      if(name==='agents')return {get:key=>live&&key===id?agent:undefined}
+      if(name==='agents')return {get:key=>live&&key===id?agent:undefined,list:()=>live?[agent]:[]}
       if(name==='llm')return {resolveModelInfo:async()=>({inputModalities:['text','image']})}
       if(name==='attachments')return {saveImages:async images=>images.map((image,i)=>({attachmentId:`image-${i}`,mediaType:image.mediaType,bytes:image.data.length,width:1,height:1})),imageHostPath:ref=>`/trusted/attachments/${ref.attachmentId}`}
       if(name==='userQuestions'&&questions)return {ask:async()=>({answers:[{id:'choice',selected:['Decline']}]})}
@@ -56,6 +60,7 @@ function harness(id='agent-1', existing: string[] = [], questions=true) {
     return {value,content}
   }
   return {ctx,agent,tools,execute,unregister:()=>{live=false},
+    guard:exec=>[...listeners.get('guard')??[]].map(fn=>fn(exec)),
     dispose:async()=>{await Promise.allSettled(effects.map(cleanup=>cleanup()))},
     emit:async(name,...args)=>{for(const fn of listeners.get(name)??[])await fn(...args,async()=>({continued:true}))}}
 }
@@ -260,6 +265,50 @@ test('removing an admitted Agent during lease verification prevents its next nat
   await assert.rejects(()=>h.execute({method:'action',args:['must-not-run']}),/actor changed/)
   assert.equal(f.rows().some(row=>row.event==='start'),false)
   assert.equal((await handle.close()).cleanup,'confirmed')
+})
+
+test('PTC roots guard hidden CUA bindings, including host wrappers, until cleanup',async t=>{
+  const f=fixture(t), h=harness('guarded',['run_code'])
+  const handle=await attachManagedLcu(h.ctx,options(h,f.app,'guarded').opts)
+  t.after(()=>handle.close())
+  for(const name of ['cua','js','js_reset',CUA_TOOL_NAME]){
+    assert.match(h.guard({name,definition:{name}})[0],/unmanaged/)
+  }
+  assert.deepEqual(h.guard({name:CUA_TOOL_NAME,definition:{origin:h.tools.get(CUA_TOOL_NAME)}}),[undefined])
+  assert.deepEqual(h.guard({name:'run_code'}),[undefined])
+  await handle.close()
+  assert.deepEqual(h.guard({name:'cua'}),[])
+})
+
+test('legacy schemas reject unmanaged tools before opening any runtime',async t=>{
+  const h=harness('legacy',['js'])
+  ;(h.ctx.tools as any).schemas=()=>[...h.tools.values()]
+  await assert.rejects(attachManagedLcu(h.ctx,options(h,fixture(t).app,'legacy').opts),/unmanaged/)
+})
+
+test('reload attaches a live Agent without created; unload drains an unfinished handshake',async t=>{
+  const f=fixture(t)
+  for(const early of [false,true]){
+    const h=harness('live')
+    ;(h.agent.session.header as any).agentPreset='heavy'
+    apply(h.ctx,{app:f.app,presets:['heavy']})
+    if(!early){
+      await h.emit('agent/pre-step',{agent:h.agent,turn:1})
+      assert.ok(h.tools.has(CUA_TOOL_NAME))
+    }
+    await h.dispose()
+    assert.equal(h.tools.size,0)
+  }
+})
+
+test('failed prompt registration rolls back the Agent tool',async t=>{
+  const h=harness('rollback')
+  ;(h.agent.session.header as any).agentPreset='heavy'
+  h.ctx.systemPrompt.section=()=>{throw new Error('fixture failure')}
+  apply(h.ctx,{app:fixture(t).app,presets:['heavy']})
+  await h.emit('agent/pre-step',{agent:h.agent,turn:1})
+  assert.equal(h.tools.size,0)
+  await h.dispose()
 })
 
 test('changing desktop presets revokes tools, interrupts active calls and waits for original turn cleanup',async t=>{

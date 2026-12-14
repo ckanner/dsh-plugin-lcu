@@ -168,6 +168,7 @@ export function apply(ctx: Context, config: Config): void {
   }
   const connections = new Map<Agent, Attached>()
   const attachments = new Map<Agent, Promise<void>>()
+  let disposed = false
 
   /** Revoke tools first, then prove turn cleanup before admitting a replacement. */
   async function detach(agent: Agent, state: Attached): Promise<void> {
@@ -225,11 +226,11 @@ export function apply(ctx: Context, config: Config): void {
    * `ask_user_question` tool uses, and only a person can reply to it.
    */
 
-  /** Open and prepare one Agent's connection; never throws. */
+  /** Open and prepare one Agent's connection; roll back partial registration. */
   async function attachOnce(agent: Agent, signal?: AbortSignal): Promise<void> {
     const existing = connections.get(agent)
     if (existing?.revoked) throw new Error('LCU was revoked with unconfirmed cleanup; inspect the previous runtime before reconnecting')
-    if (existing !== undefined || isManagedAgent(agent)) return
+    if (disposed || existing !== undefined || isManagedAgent(agent)) return
     // One plan per connection: the identity the runtime falls back to is per
     // connection, so two sessions never share one.
     let first: LcuConnection | undefined
@@ -297,8 +298,11 @@ export function apply(ctx: Context, config: Config): void {
       ctx.logger.warn(`lcu: computer use is unavailable (${reason})`)
       return
     }
-    if (first === undefined) {
-      diag('  attach: no connection was opened')
+    // A handshake can outlive the plugin, Agent or preset that requested it.
+    const agents = ctx.get('agents')
+    if (first === undefined || disposed || signal?.aborted || isManagedAgent(agent)
+      || (agents !== undefined && agents.get(String(agent.id)) !== agent) || !presetAllows(agent)) {
+      await session.close()
       return
     }
     const connection = session
@@ -309,10 +313,8 @@ export function apply(ctx: Context, config: Config): void {
     connection.sessionId = String(agent.id)
     connections.set(agent, state)
 
-    // Everything below is agent-scoped: it unwinds when the Agent is disposed.
-    agent.ctx.effect(() => () => detach(agent, state))
-
     try {
+      agent.ctx.effect(() => () => detach(agent, state))
       state.disposers.push(registerCuaTool(agent.ctx, connection, ctx, {
         currentTurn: () => state.turnId,
         callSignal: () => state.controller.signal,
@@ -332,20 +334,16 @@ export function apply(ctx: Context, config: Config): void {
           diag('  cleanup gate: retry succeeded, calls unblocked')
         },
       }))
-      diag('  attach: tools registered')
+      state.disposers.push(agent.ctx.systemPrompt.section({
+        name: 'lcu-instructions',
+        order: settings.sectionOrder,
+        text: `${ptcBridgeInstructions(BRIDGE_URL)}\n\n${LCU_HOST_NOTE}`,
+      }))
     } catch (error: unknown) {
       diag(`  attach: TOOL REGISTRATION FAILED: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`)
+      await detach(agent, state)
       throw error
     }
-
-    // The server's own pointer, plus what the server cannot know: the sandbox it
-    // runs inside here. Without it a model asked to save a screenshot discovers
-    // the boundary by probing, one failed call at a time.
-    state.disposers.push(agent.ctx.systemPrompt.section({
-      name: 'lcu-instructions',
-      order: settings.sectionOrder,
-      text: `${ptcBridgeInstructions(BRIDGE_URL)}\n\n${LCU_HOST_NOTE}`,
-    }))
 
     ctx.logger.info(`lcu: ${first.serverInfo.name ?? 'server'} attached for this session`)
   }
@@ -419,13 +417,22 @@ export function apply(ctx: Context, config: Config): void {
       diag(`  -> attach THREW: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`)
       return
     }
-    diag(`  -> attach done, connections=${String(connections.size)}, tools=${JSON.stringify(agent.ctx.tools.schemas(agent).map((t) => t.name).slice(-4))}`)
+    diag(`  -> attach done, connections=${String(connections.size)}`)
   })
+
+  // A plugin reload does not replay agent/created for existing Agents.
+  for (const agent of ctx.get('agents')?.list() ?? []) {
+    if (presetAllows(agent)) void attach(agent).catch((error: unknown) => {
+      ctx.logger.warn(`lcu: could not attach to a live Agent (${String(error)})`)
+    })
+  }
 
   // LCU binds its approvals and its explicit per-app Stop to a real turn, and
   // nothing else hands us the number: the first step of each turn opens the
   // waterfall, so record it there and pass it through untouched.
   ctx.on('agent/pre-step', async ({ agent, turn }, next) => {
+    // A live Agent may start its first step while a reload is attaching it.
+    await attachments.get(agent)?.catch(() => undefined)
     const decision = await next()
     const state = connections.get(agent)
     if (state !== undefined && !state.revoked && state.turnNumber !== turn) {
@@ -467,6 +474,7 @@ export function apply(ctx: Context, config: Config): void {
 
   // Drain every connection if the plugin itself unloads.
   ctx.effect(() => async () => {
+    disposed = true
     await Promise.allSettled([...attachments.values()])
     const live = [...connections.entries()]
     await Promise.all(live.map(([agent, state]) => detach(agent, state)))
